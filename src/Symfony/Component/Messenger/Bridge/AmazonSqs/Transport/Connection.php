@@ -67,11 +67,8 @@ class Connection
     private array $configuration;
     private SqsClient $client;
     private ?ReceiveMessageResult $currentResponse = null;
-    private ?float $receiveStartedAt = null;
     /** @var array[] */
     private array $buffer = [];
-    /** @var array<string, float> Release deadlines by receipt handle, in monotonic seconds */
-    private array $releaseDeadlines = [];
 
     public function __construct(
         array $configuration,
@@ -242,10 +239,8 @@ class Connection
     private function fetchMessages(int $fetchSize): bool
     {
         if (null === $this->currentResponse) {
-            $queueUrl = $this->getQueueUrl();
-            $this->receiveStartedAt = hrtime(true) / 1e9;
             $this->currentResponse = $this->client->receiveMessage([
-                'QueueUrl' => $queueUrl,
+                'QueueUrl' => $this->getQueueUrl(),
                 'VisibilityTimeout' => $this->configuration['visibility_timeout'],
                 'MaxNumberOfMessages' => min($fetchSize, 10), // SQS limitation
                 'MessageAttributeNames' => ['All'],
@@ -276,10 +271,6 @@ class Connection
             return false;
         }
 
-        $releaseDeadline = null !== $this->configuration['visibility_timeout'] && self::isFifoQueue($this->configuration['queue_name']) ? $this->receiveStartedAt + $this->configuration['visibility_timeout'] / 2 : null;
-        $now = hrtime(true) / 1e9;
-        $this->releaseDeadlines = array_filter($this->releaseDeadlines, static fn (float $deadline) => $deadline > $now);
-
         foreach ($this->currentResponse->getMessages() as $message) {
             $headers = [];
             $attributes = $message->getMessageAttributes();
@@ -294,10 +285,6 @@ class Connection
                 }
 
                 $headers[$name] = $attribute->getStringValue();
-            }
-
-            if (null !== $releaseDeadline && $releaseDeadline > $now && null !== $message->getReceiptHandle()) {
-                $this->releaseDeadlines[$message->getReceiptHandle()] = $releaseDeadline;
             }
 
             $this->buffer[] = [
@@ -357,8 +344,6 @@ class Connection
 
     public function delete(string $id): void
     {
-        unset($this->releaseDeadlines[$id]);
-
         $this->holdSignals(fn () => $this->client->deleteMessage([
             'QueueUrl' => $this->getQueueUrl(),
             'ReceiptHandle' => $id,
@@ -367,8 +352,6 @@ class Connection
 
     public function reject(string $id): void
     {
-        unset($this->releaseDeadlines[$id]);
-
         if ($this->configuration['delete_on_rejection']) {
             $this->delete($id);
         } else {
@@ -385,8 +368,6 @@ class Connection
      */
     public function keepalive(string $id, ?int $seconds = null): void
     {
-        unset($this->releaseDeadlines[$id]);
-
         $visibilityTimeout = $this->configuration['visibility_timeout'];
         if (null !== $visibilityTimeout && null !== $seconds && $visibilityTimeout < $seconds) {
             throw new TransportException(\sprintf('SQS visibility_timeout (%ds) cannot be smaller than the keepalive interval (%ds).', $visibilityTimeout, $seconds));
@@ -408,35 +389,22 @@ class Connection
     }
 
     /**
-     * Makes a recently received message of a FIFO queue visible again, on a best-effort basis.
+     * Makes a received message of a FIFO queue visible again.
      *
-     * Standard queues accept the receipt handle of an earlier delivery, so a release could
-     * undo the claim of another worker: messages of standard queues are never released.
-     * Only release messages within the first half of the configured visibility timeout,
-     * before any keepalive or settlement attempt.
+     * Standard queues accept the receipt handle of an earlier delivery, so a late release
+     * could undo the claim of another worker: their messages are never released.
      */
     public function release(string $id): void
     {
-        $this->holdSignals(function () use ($id) {
-            $releaseDeadline = $this->releaseDeadlines[$id] ?? null;
-            unset($this->releaseDeadlines[$id]);
+        if (!self::isFifoQueue($this->configuration['queue_name'])) {
+            return;
+        }
 
-            if (null === $releaseDeadline) {
-                return null;
-            }
-
-            $queueUrl = $this->getQueueUrl();
-
-            if (hrtime(true) / 1e9 >= $releaseDeadline) {
-                return null;
-            }
-
-            return $this->client->changeMessageVisibility([
-                'QueueUrl' => $queueUrl,
-                'ReceiptHandle' => $id,
-                'VisibilityTimeout' => 0,
-            ]);
-        });
+        $this->holdSignals(fn () => $this->client->changeMessageVisibility([
+            'QueueUrl' => $this->getQueueUrl(),
+            'ReceiptHandle' => $id,
+            'VisibilityTimeout' => 0,
+        ]));
     }
 
     public function getMessageCount(): int
@@ -545,7 +513,6 @@ class Connection
             }
 
             foreach ($this->getPendingMessages(\count($this->buffer)) as $message) {
-                unset($this->releaseDeadlines[$message['id']]);
                 $this->client->changeMessageVisibility([
                     'QueueUrl' => $this->getQueueUrl(),
                     'ReceiptHandle' => $message['id'],

@@ -117,45 +117,25 @@ class AmazonSqsIntegrationTest extends TestCase
         $this->assertNull($this->receive($otherConnection), 'Each message should be delivered once');
     }
 
-    public function testReleaseMakesAMessageVisibleAgain()
+    public function testReleaseMakesAMessageVisibleAgainAfterAKeepalive()
     {
         if (!getenv('MESSENGER_SQS_FIFO_QUEUE_DSN')) {
             $this->markTestSkipped('The "MESSENGER_SQS_FIFO_QUEUE_DSN" environment variable is required.');
         }
 
         $dsn = getenv('MESSENGER_SQS_FIFO_QUEUE_DSN');
-        $connection = Connection::fromDsn($dsn, ['visibility_timeout' => 3, 'wait_time' => 0]);
-        $connection->setup();
-        $this->clearSqs($dsn);
-        $otherConnection = Connection::fromDsn($dsn, ['visibility_timeout' => 30, 'wait_time' => 0]);
-
-        $connection->send('{"message": "Hi"}', ['type' => DummyMessage::class]);
-        $connection->release($this->receive($connection)[0]['id']);
-
-        $this->assertNotNull($encoded = $this->receive($otherConnection, 1.0), 'The released message should be visible again');
-        $otherConnection->delete($encoded[0]['id']);
-    }
-
-    public function testReleaseLeavesAMessageThatAnotherWorkerReceivedSince()
-    {
-        if (!getenv('MESSENGER_SQS_FIFO_QUEUE_DSN')) {
-            $this->markTestSkipped('The "MESSENGER_SQS_FIFO_QUEUE_DSN" environment variable is required.');
-        }
-
-        $dsn = getenv('MESSENGER_SQS_FIFO_QUEUE_DSN');
-        $connection = Connection::fromDsn($dsn, ['visibility_timeout' => 3, 'wait_time' => 0]);
+        $connection = Connection::fromDsn($dsn, ['wait_time' => 0]);
         $connection->setup();
         $this->clearSqs($dsn);
         $otherConnection = Connection::fromDsn($dsn, ['visibility_timeout' => 30, 'wait_time' => 0]);
 
         $connection->send('{"message": "Hi"}', ['type' => DummyMessage::class]);
         $id = $this->receive($connection)[0]['id'];
-
-        $otherId = $this->receive($otherConnection, 5.0)[0]['id'];
+        $connection->keepalive($id, 20);
         $connection->release($id);
 
-        $this->assertNull($this->receive(Connection::fromDsn($dsn, ['wait_time' => 0]), 1.0), 'The message received by the other worker should stay hidden');
-        $otherConnection->delete($otherId);
+        $this->assertNotNull($encoded = $this->receive($otherConnection, 1.0), 'The released message should be visible again');
+        $otherConnection->delete($encoded[0]['id']);
     }
 
     public function testReleaseLeavesAMessageOfAStandardQueueHidden()

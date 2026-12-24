@@ -4,7 +4,7 @@ CHANGELOG
 8.3
 ---
 
- * Make `AmazonSqsReceiver` and `AmazonSqsTransport` implement `ReleasableReceiverInterface` for best-effort release of FIFO queue messages when `visibility_timeout` is configured
+ * Make `AmazonSqsReceiver` and `AmazonSqsTransport` implement `ReleasableReceiverInterface` to release the messages of FIFO queues
 
 8.2
 ---
